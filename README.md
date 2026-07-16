@@ -56,6 +56,81 @@ docker exec postgres-primary psql -U postgres -d appdb -c "
 docker exec postgres-replica-1 psql -U postgres -d appdb -c "SELECT * FROM ping;"
 ```
 
+## Testing Cluster
+
+### 1. Status Container
+```bash
+docker compose ps
+```
+
+### 2. Koneksi ke Primary (read-write)
+```bash
+docker exec postgres-primary psql -U postgres -d appdb
+```
+Atau dari luar via host port:
+```bash
+psql -h localhost -p 5432 -U postgres -d appdb
+```
+
+### 3. Koneksi ke Replica (read-only)
+```bash
+docker exec postgres-replica-1 psql -U postgres -d appdb
+# atau via port host
+psql -h localhost -p 5433 -U postgres -d appdb
+```
+
+### 4. Test Replikasi Data
+```bash
+# Buat table & insert di primary
+docker exec postgres-primary psql -U postgres -d appdb -c "
+  CREATE TABLE IF NOT EXISTS users (
+    id serial primary key,
+    name text,
+    created_at timestamptz default now()
+  );
+  INSERT INTO users (name) VALUES ('Alice'), ('Bob');
+"
+
+# Cek di replica-1 — data harus sama
+docker exec postgres-replica-1 psql -U postgres -d appdb -c "SELECT * FROM users;"
+
+# Cek di replica-2
+docker exec postgres-replica-2 psql -U postgres -d appdb -c "SELECT * FROM users;"
+```
+
+### 5. Verifikasi Streaming Replication
+```bash
+# Dari primary — lihat 2 WAL sender (satu per replica)
+docker exec postgres-primary psql -U postgres -c "
+  SELECT client_addr, state, sync_state, replay_lag
+  FROM pg_stat_replication;
+"
+
+# Dari replica — cek status WAL receiver
+docker exec postgres-replica-1 psql -U postgres -c "
+  SELECT status, receiver_lsn, last_sent_lsn
+  FROM pg_stat_wal_receiver;
+"
+```
+
+### 6. Test Read-Only di Replica (harus error)
+```bash
+# Insert ke replica harus ditolak
+docker exec postgres-replica-1 psql -U postgres -d appdb -c "
+  INSERT INTO users (name) VALUES ('Eve');
+"
+# Output: ERROR:  cannot execute INSERT in a read-only transaction
+```
+
+### 7. One-liner Lengkap
+```bash
+docker compose ps && \
+docker exec postgres-primary psql -U postgres -d appdb -c "CREATE TABLE IF NOT EXISTS ping (ts timestamptz default now()); INSERT INTO ping DEFAULT VALUES; SELECT * FROM ping;" && \
+docker exec postgres-replica-1 psql -U postgres -d appdb -c "SELECT * FROM ping;" && \
+docker exec postgres-replica-2 psql -U postgres -d appdb -c "SELECT * FROM ping;" && \
+echo "✅ Replication OK"
+```
+
 ## Environment Variables
 
 | Variable | Default | Description |

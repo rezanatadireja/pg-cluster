@@ -2,17 +2,19 @@
 set -e
 
 if [ "$PG_ROLE" != "replica" ]; then
-  exit 0
+  return 0 2>/dev/null || exit 0
 fi
 
 PGDATA="${PGDATA:-/var/lib/postgresql/data}"
 
 if [ -f "$PGDATA/PG_VERSION" ]; then
   echo "Data directory already initialized, skipping pg_basebackup"
-  exit 0
+  return 0 2>/dev/null || exit 0
 fi
 
-until pg_isready -h "$PRIMARY_HOST" -p "${PRIMARY_PORT:-5432}"; do
+export PGSSLMODE=disable
+
+until pg_isready -h "$PRIMARY_HOST" -p "${PRIMARY_PORT:-5432}" -U "$REPLICATION_USER"; do
   echo "Waiting for primary ($PRIMARY_HOST:$PRIMARY_PORT) to be ready..."
   sleep 2
 done
@@ -30,7 +32,7 @@ PGPASSWORD="$REPLICATION_PASSWORD" pg_basebackup \
 touch "$PGDATA/standby.signal"
 
 cat > "$PGDATA/postgresql.auto.conf" <<EOF
-primary_conninfo = 'host=$PRIMARY_HOST port=${PRIMARY_PORT:-5432} user=$REPLICATION_USER password=$REPLICATION_PASSWORD'
+primary_conninfo = 'host=$PRIMARY_HOST port=${PRIMARY_PORT:-5432} user=$REPLICATION_USER password=$REPLICATION_PASSWORD sslmode=disable'
 EOF
 
 echo "Replica setup complete"

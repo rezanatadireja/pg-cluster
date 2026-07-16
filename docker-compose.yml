@@ -9,6 +9,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
       POSTGRES_DB: ${POSTGRES_DB:-appdb}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
       REPLICATION_USER: ${REPLICATION_USER:-replicator}
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_changeme}
     ports:
@@ -17,7 +18,7 @@ services:
       - pg-primary-data:/var/lib/postgresql/data
       - ./scripts/setup-primary.sh:/docker-entrypoint-initdb.d/setup-primary.sh
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-appdb}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -38,6 +39,7 @@ services:
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_changeme}
       PRIMARY_HOST: postgres-primary
       PRIMARY_PORT: 5432
+      PGSSLMODE: disable
     ports:
       - "${REPLICA_1_PORT:-5433}:5432"
     volumes:
@@ -51,7 +53,7 @@ services:
       postgres-primary:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-appdb}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -72,6 +74,7 @@ services:
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_changeme}
       PRIMARY_HOST: postgres-primary
       PRIMARY_PORT: 5432
+      PGSSLMODE: disable
     ports:
       - "${REPLICA_2_PORT:-5434}:5432"
     volumes:
@@ -85,7 +88,7 @@ services:
       postgres-primary:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-appdb}"]
       interval: 10s
       timeout: 5s
       retries: 10
