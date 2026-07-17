@@ -1,9 +1,20 @@
-FROM postgres:16
+FROM ongres/patroni:v4.0.4-pg16.6-build-6.39
 
-COPY scripts/setup-primary.sh /docker-entrypoint-initdb.d/setup-primary.sh
-COPY scripts/setup-replica.sh /usr/local/bin/setup-replica.sh
+USER root
 
-RUN chmod +x /usr/local/bin/setup-replica.sh
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) gosuUrl='https://github.com/tianon/gosu/releases/download/1.19/gosu-amd64' ;; \
+        aarch64|arm64) gosuUrl='https://github.com/tianon/gosu/releases/download/1.19/gosu-arm64' ;; \
+        *) echo >&2 "error: unsupported architecture '$arch'"; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /usr/local/bin/gosu "$gosuUrl"; \
+    chmod +x /usr/local/bin/gosu; \
+    gosu --version
 
-HEALTHCHECK --interval=10s --timeout=5s --retries=5 \
-  CMD pg_isready -U ${POSTGRES_USER:-postgres}
+COPY scripts/patroni-entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["patroni", "/etc/patroni.yml"]

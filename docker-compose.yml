@@ -1,101 +1,78 @@
 services:
-  postgres-primary:
-    image: cluster-pg:latest
-    build: .
-    container_name: postgres-primary
-    hostname: postgres-primary
-    environment:
-      PG_ROLE: primary
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
-      POSTGRES_DB: ${POSTGRES_DB:-appdb}
-      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
-      REPLICATION_USER: ${REPLICATION_USER:-replicator}
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_changeme}
-    ports:
-      - "${PRIMARY_PORT:-5432}:5432"
+  etcd:
+    image: gcr.io/etcd-development/etcd:v3.5.14
+    container_name: etcd
+    hostname: etcd
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd0
+      - --data-dir=/etcd-data
+      - --initial-advertise-peer-urls=http://etcd:2380
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --initial-cluster-token=etcd-cluster-pg
+      - --initial-cluster=etcd0=http://etcd:2380
+      - --initial-cluster-state=new
     volumes:
-      - pg-primary-data:/var/lib/postgresql/data
-      - ./scripts/setup-primary.sh:/docker-entrypoint-initdb.d/setup-primary.sh
+      - etcd-data:/etcd-data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-appdb}"]
-      interval: 10s
-      timeout: 5s
+      test: ["CMD", "etcdctl", "--endpoints=http://localhost:2379", "endpoint", "health"]
+      interval: 5s
+      timeout: 3s
       retries: 10
-      start_period: 15s
-    restart: unless-stopped
+      start_period: 5s
 
-  postgres-replica-1:
-    image: cluster-pg:latest
+  patroni1:
     build: .
-    container_name: postgres-replica-1
-    hostname: postgres-replica-1
-    environment:
-      PG_ROLE: replica
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
-      POSTGRES_DB: ${POSTGRES_DB:-appdb}
-      REPLICATION_USER: ${REPLICATION_USER:-replicator}
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_changeme}
-      PRIMARY_HOST: postgres-primary
-      PRIMARY_PORT: 5432
-      PGSSLMODE: disable
-    ports:
-      - "${REPLICA_1_PORT:-5433}:5432"
+    image: cluster-pg-patroni:latest
+    container_name: patroni1
+    hostname: patroni1
+    command: patroni /etc/patroni.yml
     volumes:
-      - pg-replica-1-data:/var/lib/postgresql/data
-    command: >
-      bash -c "
-        setup-replica.sh &&
-        docker-entrypoint.sh postgres
-      "
+      - ./config/patroni/patroni1.yml:/etc/patroni.yml:ro
+      - pg1-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+      - "8008:8008"
     depends_on:
-      postgres-primary:
+      etcd:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-appdb}"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    restart: unless-stopped
 
-  postgres-replica-2:
-    image: cluster-pg:latest
+  patroni2:
     build: .
-    container_name: postgres-replica-2
-    hostname: postgres-replica-2
-    environment:
-      PG_ROLE: replica
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
-      POSTGRES_DB: ${POSTGRES_DB:-appdb}
-      REPLICATION_USER: ${REPLICATION_USER:-replicator}
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_changeme}
-      PRIMARY_HOST: postgres-primary
-      PRIMARY_PORT: 5432
-      PGSSLMODE: disable
-    ports:
-      - "${REPLICA_2_PORT:-5434}:5432"
+    image: cluster-pg-patroni:latest
+    container_name: patroni2
+    hostname: patroni2
+    command: patroni /etc/patroni.yml
     volumes:
-      - pg-replica-2-data:/var/lib/postgresql/data
-    command: >
-      bash -c "
-        setup-replica.sh &&
-        docker-entrypoint.sh postgres
-      "
+      - ./config/patroni/patroni2.yml:/etc/patroni.yml:ro
+      - pg2-data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+      - "8009:8008"
     depends_on:
-      postgres-primary:
+      etcd:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-appdb}"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    restart: unless-stopped
+
+  patroni3:
+    build: .
+    image: cluster-pg-patroni:latest
+    container_name: patroni3
+    hostname: patroni3
+    command: patroni /etc/patroni.yml
+    volumes:
+      - ./config/patroni/patroni3.yml:/etc/patroni.yml:ro
+      - pg3-data:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+      - "8010:8008"
+    depends_on:
+      etcd:
+        condition: service_healthy
 
 volumes:
-  pg-primary-data:
-  pg-replica-1-data:
-  pg-replica-2-data:
+  etcd-data:
+  pg1-data:
+  pg2-data:
+  pg3-data:

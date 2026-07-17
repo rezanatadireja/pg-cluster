@@ -1,32 +1,35 @@
-# PostgreSQL Cluster — 1 Primary + 2 Replicas
+# PostgreSQL Cluster — Patroni + etcd
 
-PostgreSQL 16 cluster dengan streaming replication, siap deploy via **Docker Compose** atau **Dokploy**.
+PostgreSQL 16 HA cluster dengan **Patroni** (auto-failover) dan **etcd** (distributed consensus).
 
 ## Arsitektur
 
 ```
                     ┌──────────────────┐
-                    │   postgres-primary│  :5432 (read-write)
-                    │   wal_level=logical│
+                    │       etcd        │  DCS (distributed consensus)
+                    │     :2379/2380    │
                     └────────┬─────────┘
                              │
-              ┌──────────────┼──────────────┐
-              │              │              │
-     ┌────────▼──────┐ ┌────▼─────────┐ ┌──▼──────────┐
-     │postgres-replica│ │postgres-replica│
-     │   -1  :5433    │ │   -2  :5434    │
-     │  read-only     │ │  read-only     │
-     └────────────────┘ └────────────────┘
+         ┌───────────────────┼───────────────────┐
+         │                   │                   │
+  ┌──────▼──────┐    ┌──────▼──────┐    ┌──────▼──────┐
+  │   patroni1  │    │   patroni2  │    │   patroni3  │
+  │   pg1       │    │   pg2       │    │   pg3       │
+  │  Leader/    │    │  Replica    │    │  Replica    │
+  │  Replica    │    │             │    │             │
+  │  :5432      │    │  :5433      │    │  :5434      │
+  │  :8008      │    │  :8009      │    │  :8010      │
+  └─────────────┘    └─────────────┘    └─────────────┘
 ```
 
-- **Primary**: read-write, menerima koneksi dari aplikasi
-- **Replica**: read-only (hot standby), untuk read scaling / backup
-- **Replikasi**: asynchronous streaming replication via WAL
+- **Patroni**: manage PostgreSQL HA — auto-failover, health check, leader election
+- **etcd**: distributed configuration store (DCS) — menyimpan state cluster
+- **PostgreSQL 16**: streaming replication (asynchronous)
+- **Auto-failover**: jika leader mati, replica terpromosi jadi leader otomatis
 
 ## Prerequisites
 
-- Docker & Docker Compose (atau Dokploy)
-- PostgreSQL client (`psql`) untuk testing
+- Docker & Docker Compose
 
 ## Quick Start
 
@@ -35,54 +38,34 @@ PostgreSQL 16 cluster dengan streaming replication, siap deploy via **Docker Com
 git clone <repo-url> cluster-pg
 cd cluster-pg
 
-# Buat environment file
-cp .env.example .env
-# Edit password di .env sesuai keinginan
-
 # Build & start cluster
 docker compose up -d --build
 
-# Cek status
+# Cek status cluster
 docker compose ps
 
-# Test: buat table di primary
-docker exec postgres-primary psql -U postgres -d appdb -c "
-  CREATE TABLE IF NOT EXISTS ping (ts timestamptz DEFAULT now());
-  INSERT INTO ping DEFAULT VALUES;
-  SELECT * FROM ping;
-"
-
-# Test: baca dari replica
-docker exec postgres-replica-1 psql -U postgres -d appdb -c "SELECT * FROM ping;"
+# Cek leader & replica via patronictl
+docker exec patroni1 patronictl -c /etc/patroni.yml list
 ```
+
+## Port Mapping
+
+| Service | PostgreSQL | Patroni REST API |
+|---------|-----------|-----------------|
+| patroni1 | :5432 | :8008 |
+| patroni2 | :5433 | :8009 |
+| patroni3 | :5434 | :8010 |
 
 ## Testing Cluster
 
-### 1. Status Container
-```bash
-docker compose ps
-```
+### 1. Test Replikasi Data
 
-### 2. Koneksi ke Primary (read-write)
 ```bash
-docker exec postgres-primary psql -U postgres -d appdb
-```
-Atau dari luar via host port:
-```bash
-psql -h localhost -p 5432 -U postgres -d appdb
-```
+# Cari tahu siapa leader
+docker exec patroni1 patronictl -c /etc/patroni.yml list
 
-### 3. Koneksi ke Replica (read-only)
-```bash
-docker exec postgres-replica-1 psql -U postgres -d appdb
-# atau via port host
-psql -h localhost -p 5433 -U postgres -d appdb
-```
-
-### 4. Test Replikasi Data
-```bash
-# Buat table & insert di primary
-docker exec postgres-primary psql -U postgres -d appdb -c "
+# Write ke leader (contoh: patroni1)
+docker exec patroni1 psql -U postgres -c "
   CREATE TABLE IF NOT EXISTS users (
     id serial primary key,
     name text,
@@ -91,155 +74,107 @@ docker exec postgres-primary psql -U postgres -d appdb -c "
   INSERT INTO users (name) VALUES ('Alice'), ('Bob');
 "
 
-# Cek di replica-1 — data harus sama
-docker exec postgres-replica-1 psql -U postgres -d appdb -c "SELECT * FROM users;"
-
-# Cek di replica-2
-docker exec postgres-replica-2 psql -U postgres -d appdb -c "SELECT * FROM users;"
+# Read dari replica
+docker exec patroni2 psql -U postgres -c "SELECT * FROM users;"
+docker exec patroni3 psql -U postgres -c "SELECT * FROM users;"
 ```
 
-### 5. Verifikasi Streaming Replication
+### 2. Test Auto-Failover
+
 ```bash
-# Dari primary — lihat 2 WAL sender (satu per replica)
-docker exec postgres-primary psql -U postgres -c "
+# Matikan leader
+docker compose stop patroni1
+
+# Tunggu ~30 detik (TTL), cek siapa leader baru
+sleep 30
+docker exec patroni2 patronictl -c /etc/patroni.yml list
+
+# Start kembali node mati — otomatis join sebagai replica
+docker compose start patroni1
+sleep 10
+docker exec patroni1 patronictl -c /etc/patroni.yml list
+```
+
+### 3. Cek Status Cluster
+
+```bash
+# Via patronictl
+docker exec patroni1 patronictl -c /etc/patroni.yml list
+
+# Via REST API
+curl -s http://localhost:8008/leader
+curl -s http://localhost:8008/cluster
+
+# Via psql di leader
+docker exec patroni1 psql -U postgres -c "
   SELECT client_addr, state, sync_state, replay_lag
   FROM pg_stat_replication;
 "
-
-# Dari replica — cek status WAL receiver
-docker exec postgres-replica-1 psql -U postgres -c "
-  SELECT status, receiver_lsn, last_sent_lsn
-  FROM pg_stat_wal_receiver;
-"
-```
-
-### 6. Test Read-Only di Replica (harus error)
-```bash
-# Insert ke replica harus ditolak
-docker exec postgres-replica-1 psql -U postgres -d appdb -c "
-  INSERT INTO users (name) VALUES ('Eve');
-"
-# Output: ERROR:  cannot execute INSERT in a read-only transaction
-```
-
-### 7. One-liner Lengkap
-```bash
-docker compose ps && \
-docker exec postgres-primary psql -U postgres -d appdb -c "CREATE TABLE IF NOT EXISTS ping (ts timestamptz default now()); INSERT INTO ping DEFAULT VALUES; SELECT * FROM ping;" && \
-docker exec postgres-replica-1 psql -U postgres -d appdb -c "SELECT * FROM ping;" && \
-docker exec postgres-replica-2 psql -U postgres -d appdb -c "SELECT * FROM ping;" && \
-echo "✅ Replication OK"
 ```
 
 ## Environment Variables
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `POSTGRES_USER` | postgres | Superuser |
-| `POSTGRES_PASSWORD` | changeme | Superuser password |
-| `POSTGRES_DB` | appdb | Default database |
-| `REPLICATION_USER` | replicator | User untuk streaming replication |
-| `REPLICATION_PASSWORD` | replicator_changeme | Password replicator |
-| `PRIMARY_HOST` | postgres-primary | Hostname primary (dari replica) |
-| `PRIMARY_PORT` | 5432 | Port primary |
-| `REPLICA_1_PORT` | 5433 | Exposed port replica-1 |
-| `REPLICA_2_PORT` | 5434 | Exposed port replica-2 |
+Semua konfigurasi ada di file `config/patroni/patroni{1,2,3}.yml`.
 
-## Port Mapping
+| File | Node |
+|------|------|
+| `config/patroni/patroni1.yml` | pg1 (patroni1) |
+| `config/patroni/patroni2.yml` | pg2 (patroni2) |
+| `config/patroni/patroni3.yml` | pg3 (patroni3) |
 
-| Service | Internal | External (host) |
-|---------|----------|-----------------|
-| postgres-primary | 5432 | 5432 |
-| postgres-replica-1 | 5432 | 5433 |
-| postgres-replica-2 | 5432 | 5434 |
+### Key Config Parameters
 
-## Cara Kerja Replikasi
-
-### Primary
-1. Container start, entrypoint PostgreSQL jalan → initdb
-2. Script `setup-primary.sh` dijalankan otomatis:
-   - Membuat role `replicator` dengan REPLICATION LOGIN
-   - `ALTER SYSTEM SET` parameter WAL (`wal_level=logical`, `max_wal_senders=5`, dll)
-   - Menambahkan `pg_hba.conf` agar replicator bisa connect dari mana saja
-
-### Replica
-1. Container start, `setup-replica.sh` dijalankan via `command` di docker-compose
-2. Script menunggu primary ready (`pg_isready`)
-3. `pg_basebackup` mengambil snapshot data dari primary
-4. File `standby.signal` dibuat → PostgreSQL start sebagai hot standby
-5. `postgresql.auto.conf` diisi `primary_conninfo` → koneksi streaming otomatis
-
-## Failover (Manual)
-
-Jika primary mati, salah satu replica bisa di-promote menjadi primary:
-
-```bash
-# Promote replica-1 menjadi primary baru
-docker exec postgres-replica-1 psql -U postgres -c "SELECT pg_promote();"
-
-# Update aplikasi untuk connect ke replica-1 (port 5433)
-# Hentikan replica-2, rebuild ulang dari primary baru
-```
+| Parameter | Description |
+|-----------|-------------|
+| `scope` | Cluster name |
+| `name` | Node name |
+| `etcd3.host` | etcd endpoint |
+| `postgresql.data_dir` | Data directory |
+| `postgresql.authentication.replication` | Replication credentials |
+| `postgresql.authentication.superuser` | Superuser credentials |
+| `bootstrap.dcs.ttl` | Leader TTL in seconds (default: 30) |
+| `bootstrap.dcs.loop_wait` | Loop interval in seconds (default: 10) |
+| `bootstrap.dcs.retry_timeout` | Retry timeout in seconds (default: 10) |
 
 ## Deployment ke Dokploy
 
-### Opsi 1: Dockerfile (langsung dari GitHub)
-
-Dokploy bisa build langsung dari Dockerfile di repo:
-
 1. **Push ke GitHub**
-2. **Buat project baru di Dokploy**
-   - Pilih **Dockerfile** sebagai tipe deployment
-   - Connect ke GitHub repo
-   - Root directory: `/`
-   - Build: Dockerfile
-3. **Set Environment Variables** di Dashboard Dokploy
-4. **Set Health Check**: `/`
+2. Di Dokploy, buat project baru dengan tipe **Docker Compose**
+3. Connect ke GitHub repo
+4. Dokploy akan build image dan deploy 4 container (etcd + 3 patroni)
+5. Set persistent volumes untuk data:
+   - `pg1-data` → `/var/lib/postgresql/data`
+   - `pg2-data` → `/var/lib/postgresql/data`
+   - `pg3-data` → `/var/lib/postgresql/data`
+   - `etcd-data` → `/etcd-data`
 
-Dokploy akan otomatis:
-- Clone repo → build Docker image → deploy container
-- Pasang persistent volume untuk data
+## Komponen
 
-### Opsi 2: Docker Compose
+| Komponen | Image | Peran |
+|----------|-------|-------|
+| `etcd` | gcr.io/etcd-development/etcd:v3.5.14 | Distributed consensus store |
+| `patroni` | cluster-pg-patroni (custom) | PostgreSQL HA manager |
+| `gosu` | — | Step-down dari root ke postgres user |
 
-1. **Push ke GitHub**
-2. **Buat project di Dokploy → pilih Docker Compose**
-3. Dokploy akan baca `docker-compose.yml` dan deploy 3 service
-4. Pastikan volume persistent sudah dikonfigurasi di Dokploy
+### Custom Dockerfile
 
-### Opsi 3: CI/CD + Registry
+Patroni dijalankan dari image custom (`Dockerfile`) yang extends `ongres/patroni:v4.0.4-pg16.6-build-6.39`:
+- Install `gosu` untuk drop privileges
+- Entrypoint untuk setup direktori & permission
+- Patroni dikonfigurasi via YAML file
 
-Untuk production, build image via GitHub Actions, push ke registry (Docker Hub / GHCR), lalu Dokploy pull image:
+## Perbandingan dengan Streaming Replication Manual
 
-```
-[Push] → GitHub Actions → Build image → Push ke Registry → Dokploy deploy
-```
-
-## CI/CD
-
-### GitHub Actions (build & push ke registry)
-
-```yaml
-name: Build and Push
-on:
-  push:
-    branches: [main]
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build & Push
-        run: |
-          docker build -t ghcr.io/${{ github.repository }}:latest .
-          docker push ghcr.io/${{ github.repository }}:latest
-```
-
-Di Dokploy, set image ke `ghcr.io/username/cluster-pg:latest`, dan Dokploy akan auto-deploy tiap ada image baru (atau via webhook).
+| Fitur | Streaming Replication (sebelumnya) | Patroni (sekarang) |
+|-------|-----------------------------------|-------------------|
+| **Failover** | Manual (`SELECT pg_promote()`) | **Otomatis** |
+| **Health check** | Docker healthcheck | Patroni + etcd |
+| **Rebuild replica** | Manual (hapus volume, restart) | **Otomatis** via `pg_rewind` / `pg_basebackup` |
+| **Dependency** | Hanya PostgreSQL | Patroni + etcd |
+| **CARA KERJA** | Sederhana | Lebih kompleks tapi HA-ready |
 
 ## Catatan
 
-- **Jangan expose port 5432 langsung ke publik** tanpa firewall/SSL
-- Untuk production, gunakan **synchronous replication** jika zero-data-loss diperlukan
-- Monitoring: pasang `pg_stat_replication` query atau Grafana
+- etcd hanya 1 node (untuk dev). Untuk production, minimal 3 node etcd
+- Gunakan `patronictl` untuk operasional cluster (restart, reinit, switchover)
+- Monitoring: Patroni REST API di port `8008`, `8009`, `8010`
