@@ -1,6 +1,6 @@
-# PostgreSQL Cluster — pg_auto_failover
+# PostgreSQL Cluster — pg_auto_failover (arm64 Native)
 
-PostgreSQL 15 HA cluster dengan **pg_auto_failover** — extension untuk auto-failover PostgreSQL tanpa dependency eksternal (tanpa etcd/Patroni).
+PostgreSQL 16 HA cluster dengan **pg_auto_failover** v2.2 — native arm64 build dari source, auto-failover tanpa dependency eksternal (tanpa etcd/Patroni).
 
 ## Arsitektur
 
@@ -21,7 +21,7 @@ PostgreSQL 15 HA cluster dengan **pg_auto_failover** — extension untuk auto-fa
 
 - **pg_auto_failover**: extension PostgreSQL untuk monitor, auto-failover, dan rejoin
 - **Monitor**: coordinator cluster — track health, tentukan primary, trigger failover
-- **PostgreSQL 15**: streaming replication (async) via pgautofailover_replicator
+- **PostgreSQL 16**: streaming replication (async) via pgautofailover_replicator
 - **Auto-failover**: jika primary mati, monitor promosi standby dengan data terlengkap
 - **Auto-rejoin**: node mati yang kembali otomatis join sebagai standby
 
@@ -46,7 +46,7 @@ docker compose up -d
 docker exec pgaf-monitor su docker -c "pg_autoctl show state --pgdata /var/lib/postgresql/data"
 ```
 
-> Note: image `citusdata/pg_auto_failover:v2.0-pg15` hanya support `linux/amd64`. Di Apple Silicon (arm64) berjalan via emulasi QEMU (lebih lambat tapi fungsional).
+> Image di-build native untuk `linux/arm64` dari source — `pg_auto_failover` v2.2 di atas PostgreSQL 16. Berjalan native di Apple Silicon tanpa emulasi QEMU.
 
 ## Port Mapping
 
@@ -137,14 +137,14 @@ docker exec pgaf-node2 su docker -c "psql -U docker -d appdb -c \"
    - `node2-data` → `/var/lib/postgresql/data`
    - `node3-data` → `/var/lib/postgresql/data`
 
-> Pastikan server target adalah `linux/amd64`. Jika arm64, gunakan image multi-arch atau build dari source.
+> Server target bisa `linux/arm64` atau `linux/amd64` — build otomatis menyesuaikan platform Docker.
 
 ## Komponen
 
 | Komponen | Image | Peran |
 |----------|-------|-------|
-| Monitor | citusdata/pg_auto_failover:v2.0-pg15 | Coordinator cluster, health check, failover decision |
-| Node | citusdata/pg_auto_failover:v2.0-pg15 | PostgreSQL 15 + pgautofailover extension |
+| Monitor | pg-auto-failover:pg16-arm64 (build dari source) | Coordinator cluster, health check, failover decision |
+| Node | pg-auto-failover:pg16-arm64 (build dari source) | PostgreSQL 16 + pgautofailover extension |
 | pgAdmin | dpage/pgadmin4:latest | Management UI (opsional) |
 
 ## Perbandingan dengan Alternatif
@@ -154,13 +154,13 @@ docker exec pgaf-node2 su docker -c "psql -U docker -d appdb -c \"
 | **Failover** | Manual | **Otomatis** | **Otomatis** |
 | **Dependency** | None | etcd (3 node ideal) | **None** (built-in) |
 | **Setup** | Sederhana | Kompleks | **Sederhana** |
-| **PG Version** | 16 | 16 | **15** (v2.0) |
-| **Arm64 Support** | ✓ | ✓ | **✗** (emulasi) |
+| **PG Version** | 16 | 16 | **16** (v2.2, build source) |
+| **Arm64 Support** | ✓ | ✓ | **✓** (native) |
 
 ## Catatan
 
-- pg_auto_failover v2.0 menggunakan **PostgreSQL 15** (belum support PG16)
-- Image hanya `linux/amd64` — di arm64 berjalan via emulasi (QEMU), ~2-5x lebih lambat
+- pg_auto_failover v2.2 menggunakan **PostgreSQL 16**, di-build native dari source via Dockerfile
+- Image di-build untuk **linux/arm64** native — tanpa emulasi QEMU di Apple Silicon
 - Auth: `trust` untuk seluruh Docker network (dev setup). Untuk production, gunakan `scram-sha-256` + SSL
 - Superuser: `docker` (bukan `postgres`)
 - Monitor berisi metadata cluster di database `pg_auto_failover`

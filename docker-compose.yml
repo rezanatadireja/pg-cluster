@@ -1,6 +1,7 @@
 services:
   monitor:
-    image: citusdata/pg_auto_failover:v2.0-pg15
+    build: .
+    image: pg-auto-failover:pg16-arm64
     container_name: pgaf-monitor
     hostname: monitor
     user: root
@@ -32,7 +33,7 @@ services:
       start_period: 15s
 
   node1:
-    image: citusdata/pg_auto_failover:v2.0-pg15
+    image: pg-auto-failover:pg16-arm64
     container_name: pgaf-node1
     hostname: pgaf-node1
     user: root
@@ -63,7 +64,7 @@ services:
         condition: service_healthy
 
   node2:
-    image: citusdata/pg_auto_failover:v2.0-pg15
+    image: pg-auto-failover:pg16-arm64
     container_name: pgaf-node2
     hostname: pgaf-node2
     user: root
@@ -94,7 +95,7 @@ services:
         condition: service_healthy
 
   node3:
-    image: citusdata/pg_auto_failover:v2.0-pg15
+    image: pg-auto-failover:pg16-arm64
     container_name: pgaf-node3
     hostname: pgaf-node3
     user: root
