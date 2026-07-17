@@ -1,78 +1,147 @@
 services:
-  etcd:
-    image: gcr.io/etcd-development/etcd:v3.5.14
-    container_name: etcd
-    hostname: etcd
-    command:
-      - /usr/local/bin/etcd
-      - --name=etcd0
-      - --data-dir=/etcd-data
-      - --initial-advertise-peer-urls=http://etcd:2380
-      - --listen-peer-urls=http://0.0.0.0:2380
-      - --listen-client-urls=http://0.0.0.0:2379
-      - --advertise-client-urls=http://etcd:2379
-      - --initial-cluster-token=etcd-cluster-pg
-      - --initial-cluster=etcd0=http://etcd:2380
-      - --initial-cluster-state=new
+  monitor:
+    image: citusdata/pg_auto_failover:v2.0-pg15
+    container_name: pgaf-monitor
+    hostname: monitor
+    user: root
     volumes:
-      - etcd-data:/etcd-data
-    healthcheck:
-      test: ["CMD", "etcdctl", "--endpoints=http://localhost:2379", "endpoint", "health"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 5s
-
-  patroni1:
-    build: .
-    image: cluster-pg-patroni:latest
-    container_name: patroni1
-    hostname: patroni1
-    command: patroni /etc/patroni.yml
-    volumes:
-      - ./config/patroni/patroni1.yml:/etc/patroni.yml:ro
-      - pg1-data:/var/lib/postgresql/data
+      - monitor-data:/var/lib/postgresql/data
     ports:
       - "5432:5432"
-      - "8008:8008"
-    depends_on:
-      etcd:
-        condition: service_healthy
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ganti_password
+      POSTGRES_DB: appdb
+    command: |
+      bash -c '
+        chown docker:docker /var/lib/postgresql/data 2>/dev/null || true;
+        chmod 0700 /var/lib/postgresql/data 2>/dev/null || true;
+        su docker -c "pg_autoctl create monitor \
+          --pgdata /var/lib/postgresql/data \
+          --hostname monitor \
+          --auth trust \
+          --no-ssl" &&
+        grep -q "host all docker 0.0.0.0/0 trust" /var/lib/postgresql/data/pg_hba.conf 2>/dev/null || echo "host all docker 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf &&
+        exec su docker -c "pg_autoctl run --pgdata /var/lib/postgresql/data"
+      '
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h localhost"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 15s
 
-  patroni2:
-    build: .
-    image: cluster-pg-patroni:latest
-    container_name: patroni2
-    hostname: patroni2
-    command: patroni /etc/patroni.yml
+  node1:
+    image: citusdata/pg_auto_failover:v2.0-pg15
+    container_name: pgaf-node1
+    hostname: pgaf-node1
+    user: root
     volumes:
-      - ./config/patroni/patroni2.yml:/etc/patroni.yml:ro
-      - pg2-data:/var/lib/postgresql/data
+      - node1-data:/var/lib/postgresql/data
     ports:
       - "5433:5432"
-      - "8009:8008"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ganti_password
+      POSTGRES_DB: appdb
+    command: |
+      bash -c '
+        chown docker:docker /var/lib/postgresql/data 2>/dev/null || true;
+        chmod 0700 /var/lib/postgresql/data 2>/dev/null || true;
+        su docker -c "pg_autoctl create postgres \
+          --pgdata /var/lib/postgresql/data/pgdata \
+          --hostname pgaf-node1 \
+          --auth trust \
+          --no-ssl \
+          --dbname appdb \
+          --monitor \"postgres://autoctl_node:@monitor:5432/pg_auto_failover?sslmode=disable\"" &&
+        grep -q "host all docker 0.0.0.0/0 trust" /var/lib/postgresql/data/pgdata/pg_hba.conf 2>/dev/null || echo "host all docker 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pgdata/pg_hba.conf &&
+        exec su docker -c "pg_autoctl run --pgdata /var/lib/postgresql/data/pgdata"
+      '
     depends_on:
-      etcd:
+      monitor:
         condition: service_healthy
 
-  patroni3:
-    build: .
-    image: cluster-pg-patroni:latest
-    container_name: patroni3
-    hostname: patroni3
-    command: patroni /etc/patroni.yml
+  node2:
+    image: citusdata/pg_auto_failover:v2.0-pg15
+    container_name: pgaf-node2
+    hostname: pgaf-node2
+    user: root
     volumes:
-      - ./config/patroni/patroni3.yml:/etc/patroni.yml:ro
-      - pg3-data:/var/lib/postgresql/data
+      - node2-data:/var/lib/postgresql/data
     ports:
       - "5434:5432"
-      - "8010:8008"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ganti_password
+      POSTGRES_DB: appdb
+    command: |
+      bash -c '
+        chown docker:docker /var/lib/postgresql/data 2>/dev/null || true;
+        chmod 0700 /var/lib/postgresql/data 2>/dev/null || true;
+        su docker -c "pg_autoctl create postgres \
+          --pgdata /var/lib/postgresql/data/pgdata \
+          --hostname pgaf-node2 \
+          --auth trust \
+          --no-ssl \
+          --dbname appdb \
+          --monitor \"postgres://autoctl_node:@monitor:5432/pg_auto_failover?sslmode=disable\"" &&
+        grep -q "host all docker 0.0.0.0/0 trust" /var/lib/postgresql/data/pgdata/pg_hba.conf 2>/dev/null || echo "host all docker 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pgdata/pg_hba.conf &&
+        exec su docker -c "pg_autoctl run --pgdata /var/lib/postgresql/data/pgdata"
+      '
     depends_on:
-      etcd:
+      monitor:
         condition: service_healthy
 
+  node3:
+    image: citusdata/pg_auto_failover:v2.0-pg15
+    container_name: pgaf-node3
+    hostname: pgaf-node3
+    user: root
+    volumes:
+      - node3-data:/var/lib/postgresql/data
+    ports:
+      - "5435:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ganti_password
+      POSTGRES_DB: appdb
+    command: |
+      bash -c '
+        chown docker:docker /var/lib/postgresql/data 2>/dev/null || true;
+        chmod 0700 /var/lib/postgresql/data 2>/dev/null || true;
+        su docker -c "pg_autoctl create postgres \
+          --pgdata /var/lib/postgresql/data/pgdata \
+          --hostname pgaf-node3 \
+          --auth trust \
+          --no-ssl \
+          --dbname appdb \
+          --monitor \"postgres://autoctl_node:@monitor:5432/pg_auto_failover?sslmode=disable\"" &&
+        grep -q "host all docker 0.0.0.0/0 trust" /var/lib/postgresql/data/pgdata/pg_hba.conf 2>/dev/null || echo "host all docker 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pgdata/pg_hba.conf &&
+        exec su docker -c "pg_autoctl run --pgdata /var/lib/postgresql/data/pgdata"
+      '
+    depends_on:
+      monitor:
+        condition: service_healthy
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: pgaf-pgadmin
+    user: root
+    ports:
+      - "5050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@example.com
+      PGADMIN_DEFAULT_PASSWORD: ganti_password
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+    depends_on:
+      - monitor
+
 volumes:
-  etcd-data:
-  pg1-data:
-  pg2-data:
-  pg3-data:
+  monitor-data:
+  node1-data:
+  node2-data:
+  node3-data:
+  pgadmin-data:

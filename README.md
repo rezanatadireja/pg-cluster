@@ -1,35 +1,33 @@
-# PostgreSQL Cluster — Patroni + etcd
+# PostgreSQL Cluster — pg_auto_failover
 
-PostgreSQL 16 HA cluster dengan **Patroni** (auto-failover) dan **etcd** (distributed consensus).
+PostgreSQL 15 HA cluster dengan **pg_auto_failover** — extension untuk auto-failover PostgreSQL tanpa dependency eksternal (tanpa etcd/Patroni).
 
 ## Arsitektur
 
 ```
-                    ┌──────────────────┐
-                    │       etcd        │  DCS (distributed consensus)
-                    │     :2379/2380    │
-                    └────────┬─────────┘
-                             │
-         ┌───────────────────┼───────────────────┐
-         │                   │                   │
-  ┌──────▼──────┐    ┌──────▼──────┐    ┌──────▼──────┐
-  │   patroni1  │    │   patroni2  │    │   patroni3  │
-  │   pg1       │    │   pg2       │    │   pg3       │
-  │  Leader/    │    │  Replica    │    │  Replica    │
-  │  Replica    │    │             │    │             │
-  │  :5432      │    │  :5433      │    │  :5434      │
-  │  :8008      │    │  :8009      │    │  :8010      │
-  └─────────────┘    └─────────────┘    └─────────────┘
+                         ┌──────────────────┐
+                         │    pgaf-monitor   │  Monitor (coordinator)
+                         │   autoctl_node    │  :5432
+                         └────────┬─────────┘
+                                  │
+          ┌───────────────────────┼───────────────────────┐
+          │                       │                       │
+   ┌──────▼──────┐       ┌───────▼──────┐       ┌───────▼──────┐
+   │  pgaf-node1 │       │  pgaf-node2  │       │  pgaf-node3  │
+   │   Standby   │       │   Primary    │       │   Standby    │
+   │   :5433     │       │   :5434      │       │   :5435      │
+   └─────────────┘       └──────────────┘       └──────────────┘
 ```
 
-- **Patroni**: manage PostgreSQL HA — auto-failover, health check, leader election
-- **etcd**: distributed configuration store (DCS) — menyimpan state cluster
-- **PostgreSQL 16**: streaming replication (asynchronous)
-- **Auto-failover**: jika leader mati, replica terpromosi jadi leader otomatis
+- **pg_auto_failover**: extension PostgreSQL untuk monitor, auto-failover, dan rejoin
+- **Monitor**: coordinator cluster — track health, tentukan primary, trigger failover
+- **PostgreSQL 15**: streaming replication (async) via pgautofailover_replicator
+- **Auto-failover**: jika primary mati, monitor promosi standby dengan data terlengkap
+- **Auto-rejoin**: node mati yang kembali otomatis join sebagai standby
 
 ## Prerequisites
 
-- Docker & Docker Compose
+- Docker & Docker Compose (with Compose V2)
 
 ## Quick Start
 
@@ -38,143 +36,133 @@ PostgreSQL 16 HA cluster dengan **Patroni** (auto-failover) dan **etcd** (distri
 git clone <repo-url> cluster-pg
 cd cluster-pg
 
-# Build & start cluster
-docker compose up -d --build
+# Set password (optional — edit .env)
+cp .env.example .env
 
-# Cek status cluster
-docker compose ps
+# Start cluster
+docker compose up -d
 
-# Cek leader & replica via patronictl
-docker exec patroni1 patronictl -c /etc/patroni.yml list
+# Cek status cluster via monitor
+docker exec pgaf-monitor su docker -c "pg_autoctl show state --pgdata /var/lib/postgresql/data"
 ```
+
+> Note: image `citusdata/pg_auto_failover:v2.0-pg15` hanya support `linux/amd64`. Di Apple Silicon (arm64) berjalan via emulasi QEMU (lebih lambat tapi fungsional).
 
 ## Port Mapping
 
-| Service | PostgreSQL | Patroni REST API |
-|---------|-----------|-----------------|
-| patroni1 | :5432 | :8008 |
-| patroni2 | :5433 | :8009 |
-| patroni3 | :5434 | :8010 |
+| Service | Container | Host Port | Fungsi |
+|---------|-----------|-----------|--------|
+| pgaf-monitor | :5432 | :5432 | Monitor (coordinator) |
+| pgaf-node1 | :5432 | :5433 | PostgreSQL node 1 |
+| pgaf-node2 | :5432 | :5434 | PostgreSQL node 2 |
+| pgaf-node3 | :5432 | :5435 | PostgreSQL node 3 |
+| pgaf-pgadmin | :80 | :5050 | pgAdmin management UI |
+
+## Superuser Credentials
+
+- **User**: `docker` (default superuser, bukan `postgres`)
+- **Auth**: `trust` untuk local socket & seluruh Docker network (`172.0.0.0/8`)
+- Password tidak diperlukan di dev setup
 
 ## Testing Cluster
 
 ### 1. Test Replikasi Data
 
 ```bash
-# Cari tahu siapa leader
-docker exec patroni1 patronictl -c /etc/patroni.yml list
+# Cari primary saat ini
+docker exec pgaf-monitor su docker -c "pg_autoctl show state --pgdata /var/lib/postgresql/data"
 
-# Write ke leader (contoh: patroni1)
-docker exec patroni1 psql -U postgres -c "
+# Write ke primary — gunakan dari dalam container via local socket
+docker exec pgaf-node2 su docker -c "psql -U docker -d appdb -c \"
   CREATE TABLE IF NOT EXISTS users (
     id serial primary key,
     name text,
     created_at timestamptz default now()
   );
   INSERT INTO users (name) VALUES ('Alice'), ('Bob');
-"
+\""
 
-# Read dari replica
-docker exec patroni2 psql -U postgres -c "SELECT * FROM users;"
-docker exec patroni3 psql -U postgres -c "SELECT * FROM users;"
+# Read dari standby
+docker exec pgaf-node1 su docker -c "psql -U docker -d appdb -c 'SELECT * FROM users;'"
+docker exec pgaf-node3 su docker -c "psql -U docker -d appdb -c 'SELECT * FROM users;'"
+
+# Remote access (dari host atau container lain)
+psql -h localhost -p 5434 -U docker -d appdb -c "SELECT * FROM users;"
 ```
 
 ### 2. Test Auto-Failover
 
 ```bash
-# Matikan leader
-docker compose stop patroni1
+# Matikan primary (ganti pgaf-node2 jika berbeda)
+docker stop pgaf-node2
 
-# Tunggu ~30 detik (TTL), cek siapa leader baru
+# Tunggu failover (~20-30 detik)
 sleep 30
-docker exec patroni2 patronictl -c /etc/patroni.yml list
+docker exec pgaf-monitor su docker -c "pg_autoctl show state --pgdata /var/lib/postgresql/data"
+# node_2 atau node_3 akan naik jadi primary (timeline 2)
 
-# Start kembali node mati — otomatis join sebagai replica
-docker compose start patroni1
-sleep 10
-docker exec patroni1 patronictl -c /etc/patroni.yml list
+# Start kembali node mati — otomatis rejoin sebagai standby
+docker start pgaf-node2
+sleep 20
+docker exec pgaf-monitor su docker -c "pg_autoctl show state --pgdata /var/lib/postgresql/data"
+# node_1 kembali sebagai secondary
 ```
 
 ### 3. Cek Status Cluster
 
 ```bash
-# Via patronictl
-docker exec patroni1 patronictl -c /etc/patroni.yml list
+# Via pg_autoctl
+docker exec pgaf-monitor su docker -c "pg_autoctl show state --pgdata /var/lib/postgresql/data"
 
-# Via REST API
-curl -s http://localhost:8008/leader
-curl -s http://localhost:8008/cluster
+# Via psql di monitor
+docker exec pgaf-monitor su docker -c "psql -U docker -d pg_auto_failover -c 'SELECT * FROM pgautofailover.node;'"
 
-# Via psql di leader
-docker exec patroni1 psql -U postgres -c "
-  SELECT client_addr, state, sync_state, replay_lag
+# Cek replication lag
+docker exec pgaf-node2 su docker -c "psql -U docker -d appdb -c \"
+  SELECT client_addr, state, sync_state,
+         pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes
   FROM pg_stat_replication;
-"
+\""
 ```
-
-## Environment Variables
-
-Semua konfigurasi ada di file `config/patroni/patroni{1,2,3}.yml`.
-
-| File | Node |
-|------|------|
-| `config/patroni/patroni1.yml` | pg1 (patroni1) |
-| `config/patroni/patroni2.yml` | pg2 (patroni2) |
-| `config/patroni/patroni3.yml` | pg3 (patroni3) |
-
-### Key Config Parameters
-
-| Parameter | Description |
-|-----------|-------------|
-| `scope` | Cluster name |
-| `name` | Node name |
-| `etcd3.host` | etcd endpoint |
-| `postgresql.data_dir` | Data directory |
-| `postgresql.authentication.replication` | Replication credentials |
-| `postgresql.authentication.superuser` | Superuser credentials |
-| `bootstrap.dcs.ttl` | Leader TTL in seconds (default: 30) |
-| `bootstrap.dcs.loop_wait` | Loop interval in seconds (default: 10) |
-| `bootstrap.dcs.retry_timeout` | Retry timeout in seconds (default: 10) |
 
 ## Deployment ke Dokploy
 
 1. **Push ke GitHub**
-2. Di Dokploy, buat project baru dengan tipe **Docker Compose**
+2. Di Dokploy, buat project baru tipe **Docker Compose**
 3. Connect ke GitHub repo
-4. Dokploy akan build image dan deploy 4 container (etcd + 3 patroni)
+4. Dokploy akan deploy 5 container (monitor + 3 node + pgadmin)
 5. Set persistent volumes untuk data:
-   - `pg1-data` → `/var/lib/postgresql/data`
-   - `pg2-data` → `/var/lib/postgresql/data`
-   - `pg3-data` → `/var/lib/postgresql/data`
-   - `etcd-data` → `/etcd-data`
+   - `monitor-data` → `/var/lib/postgresql/data`
+   - `node1-data` → `/var/lib/postgresql/data`
+   - `node2-data` → `/var/lib/postgresql/data`
+   - `node3-data` → `/var/lib/postgresql/data`
+
+> Pastikan server target adalah `linux/amd64`. Jika arm64, gunakan image multi-arch atau build dari source.
 
 ## Komponen
 
 | Komponen | Image | Peran |
 |----------|-------|-------|
-| `etcd` | gcr.io/etcd-development/etcd:v3.5.14 | Distributed consensus store |
-| `patroni` | cluster-pg-patroni (custom) | PostgreSQL HA manager |
-| `gosu` | — | Step-down dari root ke postgres user |
+| Monitor | citusdata/pg_auto_failover:v2.0-pg15 | Coordinator cluster, health check, failover decision |
+| Node | citusdata/pg_auto_failover:v2.0-pg15 | PostgreSQL 15 + pgautofailover extension |
+| pgAdmin | dpage/pgadmin4:latest | Management UI (opsional) |
 
-### Custom Dockerfile
+## Perbandingan dengan Alternatif
 
-Patroni dijalankan dari image custom (`Dockerfile`) yang extends `ongres/patroni:v4.0.4-pg16.6-build-6.39`:
-- Install `gosu` untuk drop privileges
-- Entrypoint untuk setup direktori & permission
-- Patroni dikonfigurasi via YAML file
-
-## Perbandingan dengan Streaming Replication Manual
-
-| Fitur | Streaming Replication (sebelumnya) | Patroni (sekarang) |
-|-------|-----------------------------------|-------------------|
-| **Failover** | Manual (`SELECT pg_promote()`) | **Otomatis** |
-| **Health check** | Docker healthcheck | Patroni + etcd |
-| **Rebuild replica** | Manual (hapus volume, restart) | **Otomatis** via `pg_rewind` / `pg_basebackup` |
-| **Dependency** | Hanya PostgreSQL | Patroni + etcd |
-| **CARA KERJA** | Sederhana | Lebih kompleks tapi HA-ready |
+| Fitur | Streaming Replication + Manual | Patroni + etcd | pg_auto_failover |
+|-------|-------------------------------|----------------|-----------------|
+| **Failover** | Manual | **Otomatis** | **Otomatis** |
+| **Dependency** | None | etcd (3 node ideal) | **None** (built-in) |
+| **Setup** | Sederhana | Kompleks | **Sederhana** |
+| **PG Version** | 16 | 16 | **15** (v2.0) |
+| **Arm64 Support** | ✓ | ✓ | **✗** (emulasi) |
 
 ## Catatan
 
-- etcd hanya 1 node (untuk dev). Untuk production, minimal 3 node etcd
-- Gunakan `patronictl` untuk operasional cluster (restart, reinit, switchover)
-- Monitoring: Patroni REST API di port `8008`, `8009`, `8010`
+- pg_auto_failover v2.0 menggunakan **PostgreSQL 15** (belum support PG16)
+- Image hanya `linux/amd64` — di arm64 berjalan via emulasi (QEMU), ~2-5x lebih lambat
+- Auth: `trust` untuk seluruh Docker network (dev setup). Untuk production, gunakan `scram-sha-256` + SSL
+- Superuser: `docker` (bukan `postgres`)
+- Monitor berisi metadata cluster di database `pg_auto_failover`
+- Aplikasi connect ke primary via port yang ter-expose (default :5434)
+- Untuk connection pooling di production, tambahkan PgBouncer atau HAProxy
